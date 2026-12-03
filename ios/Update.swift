@@ -36,43 +36,20 @@ func sameSubject(_ a: String, _ b: String) -> Bool { let a = normalizedSubject(a
             browser.load(URLRequest(url:URL(string:"https://lks.siriusuniversity.ru/login")!))
         }
     }
+    private func prepareSession() async throws {
+        if browser.url?.host == "lks.siriusuniversity.ru" { return }
+        guard let data=AccountSecrets.read("cookies"),let fields=try? JSONDecoder().decode([[String:String]].self,from:data),!fields.isEmpty else { throw URLError(.userAuthenticationRequired) }
+        for fields in fields { let properties=Dictionary(uniqueKeysWithValues:fields.map { (HTTPCookiePropertyKey($0.key),$0.value) });if let cookie=HTTPCookie(properties:properties) { await browser.configuration.websiteDataStore.httpCookieStore.setCookie(cookie) } }
+        browser.load(URLRequest(url:URL(string:"https://lks.siriusuniversity.ru/dashboard")!))
+        for _ in 0..<100 { try Task.checkCancellation();if !browser.isLoading, browser.url?.host == "lks.siriusuniversity.ru" { if browser.url?.path.hasPrefix("/login") == true { throw URLError(.userAuthenticationRequired) };return };try await Task.sleep(nanoseconds:100_000_000) }
+        throw URLError(.timedOut)
+    }
     func refresh() async {
         guard !busy else { return }; busy = true; defer { busy = false }
         do {
             let cookies = await browser.configuration.websiteDataStore.httpCookieStore.allCookies().filter { $0.domain == "lks.siriusuniversity.ru" || $0.domain.hasSuffix(".siriusuniversity.ru") }
-            let encoded = cookies.map { cookie in Dictionary(uniqueKeysWithValues:(cookie.properties ?? [:]).map { ($0.key.rawValue,String(describing:$0.value)) }) }
-            try AccountSecrets.write(try JSONEncoder().encode(encoded),name:"cookies")
-            let script = #"""
-            (async()=>{
-              async function page(path){const r=await fetch(path,{credentials:'include'});if(!r.ok)throw Error('HTTP '+r.status);if(new URL(r.url).pathname.startsWith('/login'))throw Error('Сессия истекла — войдите заново');return new DOMParser().parseFromString(await r.text(),'text/html');}
-              function component(doc,name){for(const el of doc.querySelectorAll('[wire\\:initial-data]')){const o=JSON.parse(el.getAttribute('wire:initial-data'));if(o.fingerprint.name===name)return o.serverMemo.data;}return {};}
-              const j=component(await page('/journal/list'),'journal-list');
-              const t=component(await page('/student/trajectory'),'trajectory');
-              const d=await page('/dashboard');
-              const tidy=x=>(x||'').replace(/\s+/g,' ').trim();
-              const components=Array.from(d.querySelectorAll('[wire\\:initial-data]'));
-              const menu=components.find(el=>{try{return JSON.parse(el.getAttribute('wire:initial-data')).fingerprint.name==='user-notifications-menu'}catch{return false}});
-              const noticeItems=[], seenNotices=new Set();
-              if(menu)for(const el of menu.querySelectorAll('[wire\\:click^="openNotification"]')){
-                const m=(el.getAttribute('wire:click')||'').match(/openNotification\('([^']+)'\)/);if(!m||seenNotices.has(m[1]))continue;seenNotices.add(m[1]);
-                const parts=Array.from(el.querySelectorAll('div')).filter(x=>x.children.length===0).map(x=>tidy(x.textContent)).filter(Boolean);
-                noticeItems.push({id:m[1],title:parts[0]||tidy(el.textContent),text:parts[1]||'',time:parts[2]||''});
-              }
-              const newsItems=[],seenNews=new Set();
-              for(const el of d.querySelectorAll('a[href*="/news/show/"]')){
-                if(menu&&menu.contains(el))continue;
-                if(el.closest('[wire\\:click^="openNotification"]'))continue;
-                const m=el.getAttribute('href').match(/\/news\/show\/(\d+)/);if(!m||seenNews.has(m[1]))continue;seenNews.add(m[1]);
-                const text=tidy(el.textContent),dt=text.match(/\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}(?::\d{2})?)?/);
-                const date=dt?dt[0]:'';const title=tidy(text.replace(date,'').replace('Подробнее',''));
-                if(title)newsItems.push({id:m[1],title,date});
-              }
-              const count=menu?tidy(menu.textContent).match(/^\s*(\d+)/):null;
-              return JSON.stringify({journal:j,trajectory:t,news:newsItems.map(x=>x.title),notifications:noticeItems.map(x=>x.title),noticeItems,newsItems,unread:count?Number(count[1]):0});
-            })()
-            """#
-            let result = try await browser.callAsyncJavaScript("return await " + script, arguments: [:], in: nil, contentWorld: .page)
-            guard let text = result as? String, let root = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String:Any] else { throw URLError(.cannotParseResponse) }
+            if !cookies.isEmpty { let fields=cookies.map { cookie in Dictionary(uniqueKeysWithValues:(cookie.properties ?? [:]).map { ($0.key.rawValue,String(describing:$0.value)) }) };try AccountSecrets.write(JSONEncoder().encode(fields),name:"cookies") }
+            let root = try await LksNetwork.load()
             var marks: [String:JournalMark] = [:]
             let journal = root["journal"] as? [String:Any] ?? [:]
             for year in (journal["grades"] as? [String:Any] ?? [:]).values {
@@ -102,7 +79,7 @@ func sameSubject(_ a: String, _ b: String) -> Bool { let a = normalizedSubject(a
                 }
             }
             let old = Dictionary(uniqueKeysWithValues: snapshot.marks.map { ($0.id,$0) })
-            let changed = marks.values.filter { old[$0.id] == nil || old[$0.id]?.grade != $0.grade }
+            let changed = marks.values.filter { old[$0.id] == nil || old[$0.id]?.grade != $0.grade || old[$0.id]?.absent != $0.absent || old[$0.id]?.homework != $0.homework }
             if !snapshot.marks.isEmpty && UserDefaults.standard.bool(forKey:"accountAlerts") {
                 for mark in changed.prefix(10) { let content = UNMutableNotificationContent(); content.title = mark.discipline; content.body = "В личном кабинете есть новые данные"; content.title = "Личный кабинет"; try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier:"mark-" + mark.id, content:content, trigger:nil)) }
             }
@@ -146,28 +123,40 @@ struct DayPlannerView: View {
         busy += plans.filter { $0.kind == "event" && calendar.isDate($0.due,inSameDayAs:date) }.map { PlannerBlock(start:$0.due,end:$0.due.addingTimeInterval(1800),title:$0.title,kind:"Событие") }
         if let last = busy.filter({ $0.kind == "Пара" }).max(by:{ $0.end < $1.end }), !busy.contains(where:{ $0.start >= last.end && $0.start < last.end.addingTimeInterval(1800) }) { busy.append(PlannerBlock(start:last.end,end:last.end.addingTimeInterval(1800),title:"Отдых после пар",kind:"Отдых")) }
         var tasks: [(String,String,Int,Double)] = []
+        let lessons=UpdateData.lessons().sorted { ($0.begin ?? .distantPast)<($1.begin ?? .distantPast) }
         for plan in plans where plan.kind != "goal" && plan.kind != "event" && plan.due < beginning.addingTimeInterval(8*86400) { let days = plan.due.timeIntervalSince(beginning)/86400; tasks.append(("plan-"+plan.id.uuidString,plan.title,plan.kind == "deadline" ? 60 : 30, days < 0 ? 5 : 2.5 + 3/(days+1))) }
-        for mark in AccountStore.shared.snapshot.marks where !(mark.homework ?? "").isEmpty { tasks.append(("hw-"+mark.id,"ДЗ: " + mark.discipline,block,4)) }
+        for mark in AccountStore.shared.snapshot.marks where !(mark.homework ?? "").isEmpty {
+            guard let assigned=journalDate(mark.date),assigned<=beginning,assigned>=beginning.addingTimeInterval(-14*86400) else { continue }
+            let next=lessons.first { sameSubject($0.title,mark.discipline) && ($0.begin ?? .distantPast)>assigned.addingTimeInterval(86400) }
+            if let due=next?.begin,due<beginning { continue }
+            if next == nil && assigned<beginning.addingTimeInterval(-7*86400) { continue }
+            let days=max(1,(next?.begin ?? beginning.addingTimeInterval(7*86400)).timeIntervalSince(beginning)/86400)
+            tasks.append(("hw-"+mark.id,"ДЗ: " + mark.discipline,block,3+2/days))
+        }
         var subjects = Set<String>()
         for lesson in UpdateData.lessons().sorted(by:{ ($0.begin ?? .distantPast) < ($1.begin ?? .distantPast) }) where (lesson.begin ?? .distantPast) > beginning && (lesson.begin ?? .distantFuture) < beginning.addingTimeInterval(14*86400) {
             let name = normalizedSubject(lesson.title)
-            if subjects.insert(name).inserted && !name.contains("физкульт") { tasks.append(("review-"+name,"Подготовка: " + lesson.title,30,1.5)) }
+            if subjects.insert(name).inserted && !name.contains("физкульт") { let marks=AccountStore.shared.snapshot.marks.filter { sameSubject($0.discipline,lesson.title) }
+                let grades=marks.compactMap(\.grade);let average=grades.isEmpty ? 4 : grades.reduce(0,+)/Double(grades.count);let five=average>10 ? average/20 : average>5 ? average/2 : average
+                let last=UserDefaults.standard.object(forKey:"lastStudied-"+name) as? Date
+                let waited=last.map { min(10,beginning.timeIntervalSince($0)/86400) } ?? 10
+                tasks.append(("review-"+name,"Подготовка: " + lesson.title,30,0.5+waited/10+max(0,4-five)*0.5+min(0.6,Double(marks.filter { $0.absent == true }.count)*0.15))) }
         }
         var queue = tasks.filter { !done.contains($0.0) }.sorted { $0.3 > $1.3 }
         var result = busy
         var at = beginning.addingTimeInterval(Double(startHour)*3600)
         if calendar.isDateInToday(date) { at = max(at,Date()) }
         let end = beginning.addingTimeInterval(Double(endHour)*3600)
-        var remaining = budget
+        var remaining = max(0,budget-UserDefaults.standard.integer(forKey:key+"-minutes"))
         for boundary in busy.sorted(by:{ $0.start < $1.start }) + [PlannerBlock(start:end,end:end,title:"",kind:"")] {
             let until = min(end,boundary.start)
-            while !queue.isEmpty && remaining >= 15 && until.timeIntervalSince(at) >= 900 {
+            while !queue.isEmpty && remaining >= 15 && until.timeIntervalSince(at) >= 1200 {
                 var task = queue.removeFirst()
                 let minutes = min(block,remaining,task.2,Int(until.timeIntervalSince(at)/60))
                 result.append(PlannerBlock(start:at,end:at.addingTimeInterval(Double(minutes)*60),title:task.1,kind:"Учёба",key:task.0))
                 at = at.addingTimeInterval(Double(minutes)*60); remaining -= minutes; task.2 -= minutes
                 if task.2 >= 15 { queue.insert(task,at:0) }
-                if !queue.isEmpty && until.timeIntervalSince(at) >= Double(rest+15)*60 { result.append(PlannerBlock(start:at,end:at.addingTimeInterval(Double(rest)*60),title:"Перерыв",kind:"Отдых")); at = at.addingTimeInterval(Double(rest)*60) }
+                if !queue.isEmpty && until.timeIntervalSince(at) >= Double(rest+20)*60 { result.append(PlannerBlock(start:at,end:at.addingTimeInterval(Double(rest)*60),title:"Перерыв",kind:"Отдых")); at = at.addingTimeInterval(Double(rest)*60) }
             }
             if until.timeIntervalSince(at) >= 600 { result.append(PlannerBlock(start:at,end:until,title:"Свободное время",kind:"Свободно")) }
             at = max(at,boundary.end)
@@ -178,7 +167,9 @@ struct DayPlannerView: View {
     var body: some View { List {
         DatePicker("День",selection:$date,displayedComponents:.date)
         DisclosureGroup("Настройки дня") { Stepper("Начало: \(startHour):00",value:$startHour,in:0...20); Stepper("Конец: \(endHour):00",value:$endHour,in:(startHour+1)...24); Stepper("Блок: \(block) мин",value:$block,in:15...90,step:5); Stepper("Перерыв: \(rest) мин",value:$rest,in:5...30,step:5); Stepper("Учёба за день: \(budget) мин",value:$budget,in:30...480,step:30) }
-        ForEach(blocks) { item in HStack { VStack(alignment:.leading,spacing:5) { HStack { Text(item.start,style:.time); Text("–"); Text(item.end,style:.time) }.font(.caption.monospaced()); Text(item.title).font(.headline); Text(item.kind).font(.caption).foregroundStyle(.secondary) }; Spacer(); if let task = item.key { Button { done.insert(task); UserDefaults.standard.set(Array(done),forKey:key) } label: { Image(systemName:"checkmark.circle") } } } }
+        ForEach(blocks) { item in HStack { VStack(alignment:.leading,spacing:5) { HStack { Text(item.start,style:.time); Text("–"); Text(item.end,style:.time) }.font(.caption.monospaced()); Text(item.title).font(.headline); Text(item.kind).font(.caption).foregroundStyle(.secondary) }; Spacer(); if let task = item.key { Button { done.insert(task); UserDefaults.standard.set(Array(done),forKey:key)
+                UserDefaults.standard.set(UserDefaults.standard.integer(forKey:key+"-minutes")+Int(item.end.timeIntervalSince(item.start)/60),forKey:key+"-minutes")
+                if task.hasPrefix("review-") { UserDefaults.standard.set(date,forKey:"lastStudied-"+String(task.dropFirst(7))) } } label: { Image(systemName:"checkmark.circle") } } } }
     }.navigationTitle("План дня").task(id:key) { done = Set(UserDefaults.standard.stringArray(forKey:key) ?? []) } }
 }
 @MainActor final class PhoneCalendar: ObservableObject {
@@ -188,14 +179,22 @@ struct DayPlannerView: View {
     @Published var message = ""
     @Published var busy = false
     func connect() async { do { guard try await store.requestFullAccessToEvents() else { message = "Нет доступа к календарю"; return }; calendars = store.calendars(for:.event).filter(\.allowsContentModifications) } catch { message = error.localizedDescription } }
+    func changeCalendar(from old: String) async {
+        guard !old.isEmpty,let calendar=store.calendar(withIdentifier:old) else { await sync();return }
+        do {
+            let events=store.events(matching:store.predicateForEvents(withStart:Date().addingTimeInterval(-90*86400),end:Date().addingTimeInterval(366*86400),calendars:[calendar]))
+            for event in events where (event.notes ?? "").hasPrefix("Lecturial · ") { try store.remove(event,span:.thisEvent,commit:false) }
+            try store.commit();UserDefaults.standard.removeObject(forKey:"phoneCalendarMap-"+old);await sync()
+        } catch { message=error.localizedDescription }
+    }
     func sync() async {
         guard !busy else { return }; busy = true; defer { busy = false }
         guard let id = UserDefaults.standard.string(forKey:"phoneCalendar"),let calendar = store.calendar(withIdentifier:id),EKEventStore.authorizationStatus(for:.event) == .fullAccess else { return }
         do {
-            var mapping = UserDefaults.standard.dictionary(forKey:"phoneCalendarMap") as? [String:String] ?? [:]
+            var mapping = UserDefaults.standard.dictionary(forKey:"phoneCalendarMap-"+id) as? [String:String] ?? [:]
             var entries: [(String,String,Date,Date,String)] = []
             if UserDefaults.standard.object(forKey:"phoneCalendarLessons") as? Bool ?? true { for lesson in UpdateData.lessons() { if let start = lesson.begin,let end = lesson.finish,start > Date().addingTimeInterval(-86400) { entries.append(("lesson-"+lesson.id,lesson.title,start,end,cleanRoom(lesson.room))) } } }
-            if UserDefaults.standard.object(forKey:"phoneCalendarPlans") as? Bool ?? true { for plan in UpdateData.plans() where !plan.completed { entries.append(("plan-"+plan.id.uuidString,plan.title,plan.due,plan.due.addingTimeInterval(1800),plan.note ?? "")) } }
+            if UserDefaults.standard.object(forKey:"phoneCalendarPlans") as? Bool ?? true { for plan in PortCalendarEntries.plans(from:Calendar.current.startOfDay(for:Date()),to:Date().addingTimeInterval(90*86400)) { entries.append((plan.key,plan.title,plan.start,plan.end,plan.note)) } }
             let predicate = store.predicateForEvents(withStart: Calendar.current.startOfDay(for:Date()), end: Date().addingTimeInterval(90*86400), calendars:[calendar])
             let owned = store.events(matching:predicate).filter { ($0.notes ?? "").hasPrefix("Lecturial · ") }
             var marked: [String:EKEvent] = [:]
@@ -204,11 +203,14 @@ struct DayPlannerView: View {
             for (key,title,start,end,location) in entries {
                 keys.insert(key)
                 let event = mapping[key].flatMap { store.event(withIdentifier:$0) } ?? marked[key] ?? EKEvent(eventStore:store)
+                event.isAllDay = PortCalendarEntries.plans(from:Calendar.current.startOfDay(for:Date()),to:Date().addingTimeInterval(90*86400)).first(where:{$0.key==key})?.allDay ?? false
                 event.calendar = calendar; event.title = title; event.startDate = start; event.endDate = end; event.location = location; event.notes = "Lecturial · " + key
-                try store.save(event,span:.thisEvent,commit:true); mapping[key] = event.eventIdentifier; UserDefaults.standard.set(mapping,forKey:"phoneCalendarMap")
+                let minutes = UserDefaults.standard.object(forKey:"calendarReminder") as? Int ?? 10
+                event.alarms = minutes < 0 ? [] : [EKAlarm(relativeOffset:-Double(minutes)*60)]
+                try store.save(event,span:.thisEvent,commit:true); mapping[key] = event.eventIdentifier; UserDefaults.standard.set(mapping,forKey:"phoneCalendarMap-"+id)
             }
             for (key,id) in mapping where !keys.contains(key) { if let event = store.event(withIdentifier:id),event.startDate >= Calendar.current.startOfDay(for:Date()) { try store.remove(event,span:.thisEvent,commit:false); mapping.removeValue(forKey:key) } }
-            try store.commit(); UserDefaults.standard.set(mapping,forKey:"phoneCalendarMap"); message = "Синхронизировано: \(entries.count) событий"
+            try store.commit(); UserDefaults.standard.set(mapping,forKey:"phoneCalendarMap-"+id); message = "Синхронизировано: \(entries.count) событий"
         } catch { store.reset(); message = error.localizedDescription }
     }
 }
@@ -217,7 +219,8 @@ struct PhoneCalendarView: View {
     @AppStorage("phoneCalendar") private var selected = ""
     @AppStorage("phoneCalendarLessons") private var lessons = true
     @AppStorage("phoneCalendarPlans") private var plans = true
-    var body: some View { Form { Text("Выберите календарь iCloud, Google или другого аккаунта, добавленного в настройках iPhone."); Button("Разрешить доступ и загрузить календари") { Task { await service.connect() } }; Picker("Календарь",selection:$selected) { Text("Не выбран").tag(""); ForEach(service.calendars,id:\.calendarIdentifier) { Text($0.title).tag($0.calendarIdentifier) } }; Toggle("Занятия",isOn:$lessons); Toggle("Планы",isOn:$plans); Button("Синхронизировать") { Task { await service.sync() } }.disabled(service.busy); Text(service.message) }.navigationTitle("Календари устройства") }
+    @AppStorage("calendarReminder") private var reminder = 10
+    var body: some View { Form { Text("Выберите календарь iCloud, Google или другого аккаунта, добавленного в настройках iPhone."); Button("Разрешить доступ и загрузить календари") { Task { await service.connect() } }; Picker("Календарь",selection:$selected) { Text("Не выбран").tag(""); ForEach(service.calendars,id:\.calendarIdentifier) { Text($0.title).tag($0.calendarIdentifier) } }; Toggle("Занятия",isOn:$lessons); Toggle("Планы",isOn:$plans); Picker("Напоминание",selection:$reminder) { Text("Нет").tag(-1); ForEach([0,5,10,15,30,60],id:\.self) { Text("\($0) мин").tag($0) } }; Button("Синхронизировать") { Task { await service.sync() } }.disabled(service.busy); Text(service.message) }.navigationTitle("Календари устройства").onChange(of:selected) { old,_ in Task { await service.changeCalendar(from:old) } } }
 }
 struct FirstSetupView: View {
     @AppStorage("setupFinished") private var finished = false
@@ -278,7 +281,7 @@ struct ExpressiveStudyView: View {
             } else {
                 ScrollView(.horizontal,showsIndicators:false) { HStack(spacing:6) { tabButton("grades","Оценки"); tabButton("session","Сессия"); tabButton("alerts","Уведомления"); tabButton("news","Новости") } }.padding(.vertical,6)
                 if tab == "grades" { gradesContent }
-                if tab == "session" { ForEach(account.snapshot.subjects) { subject in VStack(alignment:.leading,spacing:10) { Text(subject.semester).font(.caption).foregroundStyle(.secondary); Text(subject.name).font(.headline); Text(subject.kind).font(.caption.bold()).padding(8).background(Color.accentColor.opacity(0.15),in:Capsule()); Text(subject.controls.joined(separator:", ")).font(.subheadline); if let passed = subject.passed { Label(passed ? "Сдано" : "Есть задолженность",systemImage:passed ? "checkmark.circle" : "exclamationmark.circle") }; Text(subject.results.joined(separator:", ")) }.padding(20).frame(maxWidth:.infinity,alignment:.leading).background(.quaternary,in:RoundedRectangle(cornerRadius:24)) } }
+                if tab == "session" { ForEach(account.snapshot.subjects) { subject in SessionSubjectCard(subject:subject,marks:marks.filter { sameSubject($0.discipline,subject.name) },events:UpdateData.lessons().filter { sameSubject($0.title,subject.name) }) } }
                 if tab == "alerts" {
                     if let count = account.snapshot.unread,count > 0 { Text("Непрочитанных в личном кабинете: \(count)").font(.caption).foregroundStyle(.secondary) }
                     ForEach(account.snapshot.noticeItems ?? []) { item in Link(destination:URL(string:"https://lks.siriusuniversity.ru/dashboard")!) { VStack(alignment:.leading,spacing:4) { Text(item.title).font(.headline); if !item.text.isEmpty { Text(item.text).font(.subheadline).foregroundStyle(.secondary) }; if !item.time.isEmpty { Text(item.time).font(.caption).foregroundStyle(.secondary) } }.padding(16).frame(maxWidth:.infinity,alignment:.leading).background(.quaternary,in:RoundedRectangle(cornerRadius:24)) }.buttonStyle(.plain) }
@@ -381,4 +384,29 @@ enum AccountSecrets {
     static func key() throws -> SymmetricKey { if let data = read("cacheKey") { return SymmetricKey(data:data) }; let key = SymmetricKey(size:.bits256); try write(key.withUnsafeBytes { Data($0) },name:"cacheKey"); return key }
     static func encrypt(_ data: Data) throws -> Data { guard let sealed = try AES.GCM.seal(data,using:key()).combined else { throw URLError(.cannotWriteToFile) }; return sealed }
     static func decrypt(_ data: Data) throws -> Data { guard let stored = read("cacheKey") else { throw URLError(.userAuthenticationRequired) }; return try AES.GCM.open(AES.GCM.SealedBox(combined:data),using:SymmetricKey(data:stored)) }
+}
+
+struct SessionSubjectCard: View {
+    let subject: AssessmentSubject
+    let marks: [JournalMark]
+    let events: [Lesson]
+    var hint: String {
+        let recorded=marks.filter { $0.absent != nil },grades=marks.compactMap(\.grade)
+        var notes:[String]=[]
+        if !recorded.isEmpty && Double(recorded.filter { $0.absent == false }.count)/Double(recorded.count)<0.7 { notes.append("Посещаемость ниже 70 % — уточните условия допуска у преподавателя") }
+        func five(_ n:Double)->Double { n>10 ? n/20 : n>5 ? n/2 : n }
+        if !grades.isEmpty && five(grades.reduce(0,+)/Double(grades.count))<3.5 { notes.append("Средний по журналу ниже 3,5 — стоит подтянуть") }
+        if grades.contains(where:{ five($0)<3 }) { notes.append("Есть двойки — уточните возможность пересдачи") }
+        return notes.joined(separator:". ")
+    }
+    var body: some View { VStack(alignment:.leading,spacing:10) {
+        Text(subject.semester).font(.caption).foregroundStyle(.secondary)
+        Text(subject.name).font(.headline)
+        Text(subject.kind).font(.caption.bold()).padding(8).background(Color.accentColor.opacity(0.15),in:Capsule())
+        Text(subject.kind == "Экзамен" ? "Итоговая оценка за семестр; условия сдачи уточняйте у преподавателя." : subject.kind == "Дифф. зачёт" ? "Зачёт с оценкой, учитываемой в среднем балле." : subject.kind == "Зачёт" ? "Результат: зачтено или не зачтено." : "Промежуточные работы и другие формы контроля.").font(.caption).foregroundStyle(.secondary)
+        if let passed=subject.passed { Label(passed ? "Сдано" : "Есть задолженность",systemImage:passed ? "checkmark.circle" : "exclamationmark.circle") }
+        if !subject.results.isEmpty { Text(subject.results.joined(separator:", ")) }
+        if !hint.isEmpty { Text(hint).font(.caption).foregroundStyle(.orange) }
+        ForEach(events.filter { ($0.begin ?? .distantPast)>=Date() && ["экзам","зач","консульт"].contains(where:($0.type ?? "").lowercased().contains) }.sorted { ($0.begin ?? .distantPast)<($1.begin ?? .distantPast) }) { event in Text(event.date + " · " + event.start + " · " + cleanRoom(event.room)).font(.caption) }
+    }.padding(20).frame(maxWidth:.infinity,alignment:.leading).background(.quaternary,in:RoundedRectangle(cornerRadius:24)) }
 }

@@ -80,8 +80,11 @@ enum TokenVault {
         return (try? JSONSerialization.jsonObject(with:data)) as? [String:Any] ?? [:]
     }
     func automatic(lessons: [Lesson], group: String, week: Date) async {
-        guard UserDefaults.standard.bool(forKey:"outlookAuto"), connected, !busy else { return }
-        await sync(lessons: lessons, group: group, week: week)
+        guard UserDefaults.standard.bool(forKey:"outlookAuto"), connected else { return }
+        var pending=UserDefaults.standard.dictionary(forKey:"outlookPending") as? [String:Data] ?? [:]
+        if let data=try? JSONEncoder().encode(lessons) { pending[group+"|"+String(week.timeIntervalSince1970)]=data;UserDefaults.standard.set(pending,forKey:"outlookPending") }
+        guard !busy else { return }
+        await retryPending()
     }
     func sync(lessons: [Lesson], group: String, week: Date) async {
         guard !busy else { return }; busy = true; defer { busy = false }
@@ -95,15 +98,45 @@ enum TokenVault {
             let weekKey = "outlookWeek-" + id + "-" + group + "-" + String(Int(week.timeIntervalSince1970 / 86400))
             let previous = UserDefaults.standard.stringArray(forKey: weekKey) ?? []
             var current: [String] = []
+            var adopted: [String:String] = [:]
+            var page = "/me/calendars/" + component + "/events?$select=id,transactionId&$top=100"
+            for _ in 0..<100 {
+                let batch=try await graph("GET",page)
+                for event in batch["value"] as? [[String:Any]] ?? [] { if let key=event["transactionId"] as? String,let remote=event["id"] as? String { adopted[key]=remote } }
+                guard let next=batch["@odata.nextLink"] as? String,let url=URL(string:next),url.scheme == "https",url.host == "graph.microsoft.com",url.path.hasPrefix("/v1.0/") else { break }
+                page=String(url.path.dropFirst(5)) + (url.query.map { "?"+$0 } ?? "")
+            }
             let f = ISO8601DateFormatter()
             for lesson in lessons {
                 guard let start = lesson.begin, let end = lesson.finish else { continue }
                 let digest = SHA256.hash(data:Data((group + lesson.id).utf8)).map { String(format:"%02x",$0) }.joined()
+                if mapping[digest] == nil { mapping[digest]=adopted[digest] }
                 current.append(digest)
                 var body: [String:Any] = ["subject":lesson.title,"location":["displayName":lesson.room],"start":["dateTime":f.string(from:start),"timeZone":"UTC"],"end":["dateTime":f.string(from:end),"timeZone":"UTC"],"transactionId":digest]
-                if let remote = mapping[digest], let escaped = remote.addingPercentEncoding(withAllowedCharacters:.alphanumerics) { body.removeValue(forKey: "transactionId"); _ = try await graph("PATCH","/me/events/" + escaped,body:body) }
+                if let remote = mapping[digest], let escaped = remote.addingPercentEncoding(withAllowedCharacters:.alphanumerics) { body.removeValue(forKey: "transactionId"); do { _ = try await graph("PATCH","/me/events/" + escaped,body:body) } catch { if (error as NSError).code == 404 { mapping.removeValue(forKey:digest);body["transactionId"]=digest;let created=try await graph("POST","/me/calendars/"+component+"/events",body:body);mapping[digest]=created["id"] as? String } else { throw error } } }
                 else { let result = try await graph("POST","/me/calendars/" + component + "/events",body:body); if let remote = result["id"] as? String { mapping[digest] = remote; UserDefaults.standard.set(mapping,forKey:scope) } }
             }
+            let planScope = "outlookPlans-" + id
+            var planMap = UserDefaults.standard.dictionary(forKey:planScope) as? [String:String] ?? [:]
+            let plans = PortCalendarEntries.plans(from:Calendar.current.startOfDay(for:Date()),to:Date().addingTimeInterval(90*86400))
+            var desiredPlans = Set<String>()
+            for plan in plans {
+                desiredPlans.insert(plan.key)
+                let digest = SHA256.hash(data:Data(plan.key.utf8)).map { String(format:"%02x",$0) }.joined()
+                if planMap[plan.key] == nil { planMap[plan.key]=adopted[digest] }
+                var body: [String:Any] = ["subject":plan.title,"body":["contentType":"text","content":plan.note + "\nИз планов Lecturial 2"],"start":["dateTime":f.string(from:plan.start),"timeZone":"UTC"],"end":["dateTime":f.string(from:plan.end),"timeZone":"UTC"],"transactionId":digest]
+                body["isAllDay"] = plan.allDay
+                if plan.allDay {
+                    let dayFormatter = DateFormatter();dayFormatter.locale = Locale(identifier:"en_US_POSIX");dayFormatter.dateFormat = "yyyy-MM-dd"
+                    body["start"] = ["dateTime":dayFormatter.string(from:plan.start)+"T00:00:00","timeZone":"Russian Standard Time"]
+                    body["end"] = ["dateTime":dayFormatter.string(from:plan.end)+"T00:00:00","timeZone":"Russian Standard Time"]
+                }
+                if let remote=planMap[plan.key],let escaped=remote.addingPercentEncoding(withAllowedCharacters:.alphanumerics) { body.removeValue(forKey:"transactionId");do { _ = try await graph("PATCH","/me/events/"+escaped,body:body) } catch { if (error as NSError).code == 404 { planMap.removeValue(forKey:plan.key) } else { throw error } } }
+                if planMap[plan.key] == nil { let result=try await graph("POST","/me/calendars/"+component+"/events",body:body);planMap[plan.key]=result["id"] as? String }
+                UserDefaults.standard.set(planMap,forKey:planScope)
+            }
+            for (key,remote) in planMap where !desiredPlans.contains(key) { if let escaped=remote.addingPercentEncoding(withAllowedCharacters:.alphanumerics) { do { _ = try await graph("DELETE","/me/events/"+escaped) } catch { if (error as NSError).code != 404 { throw error } };planMap.removeValue(forKey:key) } }
+            UserDefaults.standard.set(planMap,forKey:planScope)
             for removed in previous where !current.contains(removed) {
                 if let remote = mapping[removed], let escaped = remote.addingPercentEncoding(withAllowedCharacters: .alphanumerics) {
                     do { _ = try await graph("DELETE", "/me/events/" + escaped) }
@@ -113,8 +146,15 @@ enum TokenVault {
             }
             UserDefaults.standard.set(mapping, forKey: scope)
             UserDefaults.standard.set(current, forKey: weekKey)
+            var pending=UserDefaults.standard.dictionary(forKey:"outlookPending") as? [String:Data] ?? [:]
+            pending.removeValue(forKey:group+"|"+String(week.timeIntervalSince1970));UserDefaults.standard.set(pending,forKey:"outlookPending")
             status = "Синхронизировано занятий: \(lessons.count)"
         } catch { status = error.localizedDescription }
+    }
+    func retryPending() async {
+        guard connected,!busy,UserDefaults.standard.bool(forKey:"outlookAuto") else { return }
+        let pending=UserDefaults.standard.dictionary(forKey:"outlookPending") as? [String:Data] ?? [:]
+        for (key,data) in pending { guard let separator=key.lastIndex(of:"|"),let seconds=Double(key[key.index(after:separator)...]),let lessons=try? JSONDecoder().decode([Lesson].self,from:data) else { continue };await sync(lessons:lessons,group:String(key[..<separator]),week:Date(timeIntervalSince1970:seconds)) }
     }
     func disconnect() { try? TokenVault.save(nil); connected = false; UserDefaults.standard.set(false,forKey:"outlookAuto"); status = "Отключено" }
 }

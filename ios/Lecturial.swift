@@ -93,7 +93,7 @@ actor ScheduleAPI {
         let target = calendar.dateInterval(of: .weekOfYear, for: week)!.start
         let offset = calendar.dateComponents([.day], from: source, to: target).day! / 7
         guard abs(offset) <= 104 else { throw URLError(.badURL) }
-        for _ in 0..<abs(offset) { try await call(offset > 0 ? "addWeek" : "minusWeek", []) }
+        for _ in 0..<abs(offset) { try Task.checkCancellation(); try await call(offset > 0 ? "addWeek" : "minusWeek", []) }
         let events = (memo["data"] as? [String: Any])?["events"] as? [String: Any] ?? [:]
         return events.values.flatMap { $0 as? [[String: Any]] ?? [] }.compactMap { raw in
             guard let title = raw["discipline"] as? String, let date = raw["date"] as? String else { return nil }
@@ -114,13 +114,14 @@ actor ScheduleAPI {
         let key = "week-" + group + "-" + String(Int(week.timeIntervalSince1970 / 86400))
         lessons = (UserDefaults.standard.data(forKey: key)).flatMap { try? JSONDecoder().decode([Lesson].self, from: $0) } ?? []
         message = lessons.isEmpty ? "" : "Сохранённое расписание"
-        do { lessons = try await api.fetch(group: group, week: week); UserDefaults.standard.set(try JSONEncoder().encode(lessons), forKey: key); await LessonAlertService.update(lessons.filter { matchesLanguageTeacher($0,group:group) }); await SystemFeatures.update(lessons, group: group); await PhoneCalendar.shared.sync(); await OutlookSync.shared.automatic(lessons: lessons.filter { matchesLanguageTeacher($0,group:group) }, group: group, week: week); message = lessons.isEmpty ? "На эту неделю занятий нет" : "Обновлено" }
+        do { let old = lessons; lessons = try await api.fetch(group: group, week: week); await ScheduleChanges.record(old:old,new:lessons,group:group); UserDefaults.standard.set(try JSONEncoder().encode(lessons), forKey: key); await LessonAlertService.update(lessons.filter { matchesLanguageTeacher($0,group:group) }); await SystemFeatures.update(lessons, group: group); await PhoneCalendar.shared.sync(); await OutlookSync.shared.automatic(lessons: lessons.filter { matchesLanguageTeacher($0,group:group) }, group: group, week: week); message = lessons.isEmpty ? "На эту неделю занятий нет" : "Обновлено" }
         catch { message = "Не удалось обновить расписание: " + error.localizedDescription }
     }
 }
 
 @main struct LecturialApp: App {
     init() {
+        BackgroundRefresh.register()
         if let url = Bundle.main.url(forResource: "manrope_regular", withExtension: "ttf") { CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil) }
     }
     var body: some Scene { WindowGroup { AppRootView() } }
@@ -141,6 +142,7 @@ struct AppRootView: View {
             ScheduleView().tag(0).toolbar(.hidden, for: .tabBar)
             PlansView().tag(1).toolbar(.hidden, for: .tabBar)
             ExpressiveStudyView().tag(3).toolbar(.hidden, for: .tabBar)
+            NavigationStack { CampusDirectoryView() }.tag(4).toolbar(.hidden, for: .tabBar)
             AppearanceView().tag(2).toolbar(.hidden, for: .tabBar)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -150,6 +152,7 @@ struct AppRootView: View {
                 navItem(0, "Расписание", "calendar", accent)
                 navItem(1, "Планы", "checklist", accent)
                 navItem(3, "Учёба", "graduationcap", accent)
+                navItem(4, "Навигация", "location.north.line", accent)
                 navItem(2, "Настройки", "gearshape", accent)
             }.padding(.horizontal, 12).padding(.vertical, 10)
             .background { (isPaperTheme(theme) || !dark ? Color(hex: 0xEBEDF7) : Color(hex: 0x20222B)).ignoresSafeArea(edges: .bottom) }
@@ -159,14 +162,14 @@ struct AppRootView: View {
             if selected == 0 { ScheduleBackground(style: background, accent: accent, dark: isPaperTheme(theme) ? false : dark) }
             else { (isPaperTheme(theme) ? paperBackground(theme) : (dark ? Color.black : Color(white: 0.96))).ignoresSafeArea() }
         }
-        .tint(accent).preferredColorScheme(isPaperTheme(theme) ? .light : (dark ? .dark : .light)).onChange(of:scenePhase) { _,phase in if phase == .active, AccountStore.shared.browser.url?.host == "lks.siriusuniversity.ru" { Task { await AccountStore.shared.refresh() } } }.fullScreenCover(isPresented: Binding(get: { !setupFinished },set: { if !$0 { setupFinished = true } })) { FirstSetupView() }
+        .tint(accent).preferredColorScheme(isPaperTheme(theme) ? .light : (dark ? .dark : .light)).onChange(of:scenePhase) { _,phase in if phase == .active { Task { await OutlookSync.shared.retryPending(); await PhoneCalendar.shared.sync(); if AccountSecrets.read("cookies") != nil { await AccountStore.shared.refresh() } } } }.fullScreenCover(isPresented: Binding(get: { !setupFinished },set: { if !$0 { setupFinished = true } })) { FirstSetupView() }
     }
     func navItem(_ index: Int, _ title: String, _ symbol: String, _ accent: Color) -> some View {
         Button {
             withAnimation(reduceMotion ? nil : .spring(response: 0.35, dampingFraction: 0.85)) { selected = index }
         } label: {
             VStack(spacing: 5) {
-                Image(systemName: symbol).font(.system(size: 20, weight: selected == index ? .semibold : .regular)).frame(width: 64, height: 32).background(selected == index ? accent.opacity(0.2) : .clear, in: Capsule())
+                Image(systemName: symbol).font(.system(size: 20, weight: selected == index ? .semibold : .regular)).frame(width: 52, height: 32).background(selected == index ? accent.opacity(0.2) : .clear, in: Capsule())
                 Text(title).font(.caption.weight(selected == index ? .semibold : .medium)).lineLimit(1).minimumScaleFactor(0.8)
             }.foregroundStyle(selected == index ? accent : (dark ? Color(hex: 0xBFC1CC) : Color(hex: 0x535560))).frame(maxWidth: .infinity).frame(minHeight: 48).contentShape(Rectangle())
         }.buttonStyle(.plain).accessibilityAddTraits(selected == index ? [.isSelected] : [])
@@ -242,7 +245,7 @@ struct ScheduleView: View {
             .safeAreaInset(edge: .bottom) { if !store.lessons.isEmpty { Text("За неделю: \(store.lessons.count) занятий · \(Set(store.lessons.map(\.title)).count) предметов").font(.caption).padding(8).frame(maxWidth: .infinity).background(.ultraThinMaterial) } }
             .toolbar { Button { settings = true } label: { Image(systemName: "gearshape") } }
             .refreshable { await store.load(group: group, week: week) }
-            .task { await store.load(group: group, week: week) }
+            .task { await store.load(group: group, week: week); await WikiStore.shared.refresh() }
             .onChange(of:languageTeacherRevision) { _,_ in store.objectWillChange.send() }
             .task(id: group) { while !Task.isCancelled { await SystemFeatures.update(store.lessons, group: group); do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { break } } }
             .sheet(isPresented: $settings, onDismiss: { Task { await store.load(group: group, week: week) } }) {
@@ -270,13 +273,15 @@ struct StudyTask: Codable, Identifiable {
     var note: String?
     var recurrence: String?
     var kind: String?
+    var allDay: Bool?
+    var durationMinutes: Int?
 }
 @MainActor final class PlansStore: ObservableObject {
     @Published var tasks: [StudyTask] = []
     @Published var error = ""
     init() { if let data = UserDefaults.standard.data(forKey: "plans") { tasks = (try? JSONDecoder().decode([StudyTask].self, from: data)) ?? [] } }
     func save() {
-        do { let data = try JSONEncoder().encode(tasks); UserDefaults.standard.set(data, forKey: "plans"); WidgetStore.defaults?.set(data, forKey: "plans"); WidgetCenter.shared.reloadAllTimelines() }
+        do { let data = try JSONEncoder().encode(tasks); UserDefaults.standard.set(data, forKey: "plans"); WidgetStore.defaults?.set(data, forKey: "plans"); WidgetCenter.shared.reloadAllTimelines(); Task { await PhoneCalendar.shared.sync(); await OutlookSync.shared.automatic(lessons:UpdateData.lessons(),group:UserDefaults.standard.string(forKey:"group") ?? "",week:Calendar(identifier:.iso8601).dateInterval(of:.weekOfYear,for:Date())!.start) } }
         catch { self.error = error.localizedDescription }
     }
     func add(title: String, due: Date, remind: Bool) async {
@@ -493,7 +498,7 @@ struct AppearanceView: View {
                     Button("Сбросить карточки") { titleSize = 16; spacing = 20; radius = 24; opacity = 0.78; room = true; teacher = true; end = true; wrap = true }
                 }
                 Section("Виджет") { Text(widgetStatus).font(.caption); Text("После установки через AltStore сохраняйте расширения. Для данных нужен общий App Group приложения и виджета.").font(.caption).foregroundStyle(.secondary) }
-                Section("Возможности") { Toggle("Live Activities", isOn: $liveActivities); NavigationLink("Поиск расписания") { TargetSearchView() }; NavigationLink("Аналитика сохранённых недель") { AnalyticsView() }; NavigationLink("Календари устройства / Google") { PhoneCalendarView() }; NavigationLink("Начальная настройка") { FirstSetupView() }; NavigationLink("Outlook") { OutlookView() }; NavigationLink("Экспорт календаря") { CalendarExportView() }; NavigationLink("Напоминания о занятиях") { LessonAlertsView() } }
+                Section("Возможности") { Toggle("Live Activities", isOn: $liveActivities); NavigationLink("Поиск расписания") { TargetSearchView() }; NavigationLink("Аналитика сохранённых недель") { AnalyticsView() }; NavigationLink("Кампус · помещения") { CampusDirectoryView() }; NavigationLink("Тьюторский режим") { TutorView() }; NavigationLink("История изменений") { ChangesView() }; NavigationLink("Календари устройства / Google") { PhoneCalendarView() }; NavigationLink("Начальная настройка") { FirstSetupView() }; NavigationLink("Outlook") { OutlookView() }; NavigationLink("Экспорт календаря") { CalendarExportView() }; NavigationLink("Напоминания о занятиях") { LessonAlertsView() } }
                 Section("О приложении") { Text("Lecturial 2 · iOS"); Text("Неофициальное приложение университета «Сириус»").font(.caption) }
             }.navigationTitle("Настройки")
         }.preferredColorScheme(isPaperTheme(theme) ? .light : (dark ? .dark : .light)).tint(themeColor(theme, custom: customAccent))
@@ -570,7 +575,9 @@ struct PlanEditor: View {
             TextField("Название", text: $task.title)
             TextField("Заметка", text: Binding(get: { task.note ?? "" }, set: { task.note = $0 }), axis: .vertical)
             Picker("Тип", selection: Binding(get: { task.kind ?? "task" }, set: { task.kind = $0 })) { Text("Задача").tag("task"); Text("Цель").tag("goal"); Text("Дедлайн").tag("deadline"); Text("Событие").tag("event") }
+            Toggle("Весь день",isOn:Binding(get:{task.allDay ?? false},set:{task.allDay=$0}))
             DatePicker("Срок", selection: $task.due)
+            Stepper("Длительность: \(task.durationMinutes ?? 30) мин",value:Binding(get:{task.durationMinutes ?? 30},set:{task.durationMinutes=$0}),in:5...1440,step:5)
             Picker("Повтор", selection: Binding(get: { task.recurrence ?? "none" }, set: { task.recurrence = $0 })) { Text("Нет").tag("none"); Text("Ежедневно").tag("daily"); Text("Еженедельно").tag("weekly"); Text("Ежемесячно").tag("monthly"); Text("Ежегодно").tag("yearly") }
             Toggle("Выполнено", isOn: $task.completed)
             Text("После выполнения повторяющийся план переносится на следующий срок.").font(.caption).foregroundStyle(.secondary)
@@ -582,6 +589,7 @@ struct PlanEditor: View {
 }
 
 struct ExpressiveLessonCard: View {
+    @ObservedObject private var wiki = WikiStore.shared
     @State private var appeared = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var account = AccountStore.shared
@@ -617,8 +625,9 @@ struct ExpressiveLessonCard: View {
                     Label("Сейчас · осталось \(max(1, Int(end.timeIntervalSince(timeline.date) / 60))) мин", systemImage: "clock.fill").font(.caption.bold()).foregroundStyle(accent)
                     ProgressView(value: timeline.date.timeIntervalSince(start), total: max(1, end.timeIntervalSince(start))).tint(accent)
                 }
+                if (UserDefaults.standard.string(forKey:"group") ?? "").uppercased().hasPrefix("ИОП-ИТ") { ForEach(wiki.notes(lesson)) { note in Link("Конспект: " + note.title,destination:URL(string:"https://arduradiokot.github.io/sirius-it-wiki/#/study/" + note.day + "/" + note.slug)!).font(.caption) } }
                 if let comment = lesson.comment, !comment.isEmpty { Text(comment).font(.caption).foregroundStyle(.secondary) }
-                if let raw = lesson.onlineURL, let url = URL(string: raw), ["https","http"].contains(url.scheme ?? "") { Link("Подключиться", destination: url).buttonStyle(.borderedProminent).buttonBorderShape(.capsule) }
+                if let raw = lesson.onlineURL, let url = URL(string: raw), url.scheme == "https" { Link("Подключиться", destination: url).buttonStyle(.borderedProminent).buttonBorderShape(.capsule) }
             }
             .padding(.leading, 26).padding(.trailing, 20).padding(.vertical, 22)
             .frame(maxWidth: .infinity, alignment: .leading)

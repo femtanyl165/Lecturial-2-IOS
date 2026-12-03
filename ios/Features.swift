@@ -92,7 +92,28 @@ struct AnalyticsView: View {
     var body: some View {
         let items = lessons
         List {
+            Section("Проверка по сайту") { NavigationLink("Общие окна нескольких групп") { CommonWindowsView() }; NavigationLink("Свободное время аудитории") { RoomAvailabilityView() } }
             Section("Сохранённое расписание") { Text("Занятий: \(items.count)"); Text("Часов: \(items.reduce(0.0) { $0 + max(0, ($1.finish?.timeIntervalSince($1.begin ?? Date()) ?? 0) / 3600) }, specifier: "%.1f")") }
+            Section("Нагрузка по дням") {
+                ForEach(Array(Set(items.map(\.date))).sorted(),id:\.self) { date in
+                    let day=items.filter { $0.date==date }
+                    let minutes=day.reduce(0) { $0 + max(0,Int(($1.finish?.timeIntervalSince($1.begin ?? Date()) ?? 0)/60)) }
+                    Text("\(date) · \(day.count) занятий · \(minutes/60) ч \(minutes%60) мин")
+                }
+            }
+            Section("Преподаватели") {
+                ForEach(Array(Set(items.flatMap { $0.teacher.split(separator:",").map { $0.trimmingCharacters(in:.whitespaces) } })).sorted(),id:\.self) { teacher in
+                    Text(teacher + " · " + String(items.filter { $0.teacher.contains(teacher) }.count) + " занятий")
+                }
+            }
+            Section("Свободные аудитории по загруженному расписанию") {
+                Text("Это занятость только в сохранённых данных выбранного расписания; свободность по всему университету не подтверждена.").font(.caption).foregroundStyle(.secondary)
+                let now=Date()
+                ForEach(Array(Set(items.map { cleanRoom($0.room) })).filter { !$0.isEmpty }.sorted(),id:\.self) { room in
+                    let occupied=items.contains { cleanRoom($0.room)==room && ($0.begin ?? .distantFuture)<=now && now<($0.finish ?? .distantPast) }
+                    Label(room,systemImage:occupied ? "person.fill" : "door.left.hand.open").foregroundStyle(occupied ? Color.secondary : Color.green)
+                }
+            }
             Section("Нагрузка по предметам") { ForEach(Dictionary(grouping: items, by: \.title).keys.sorted(), id: \.self) { title in HStack { Text(title); Spacer(); Text("\(items.filter { $0.title == title }.count)") } } }
             Section("Аудитории") { ForEach(Array(Set(items.map(\.room).filter { !$0.isEmpty })).sorted(), id: \.self) { Text($0) } }
             Section("Окна между занятиями") {

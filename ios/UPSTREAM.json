@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/neckmnull/Lecturial-2",
-  "commit": "9bbece90c9d3821e2d87868db0452d37149999e3",
-  "version": "1.13.2",
-  "ios_port": "incremental; known remaining differences documented in README.md"
+  "commit": "2c56c8b509f1a16e42358c2dde68ed42bdcdeed1",
+  "version": "1.14.0",
+  "portStatus": "partial; see PORT-1.14.0.md"
 }
