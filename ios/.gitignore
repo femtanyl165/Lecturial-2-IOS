@@ -1,0 +1,14 @@
+APIConfig.plist
+sect.txt
+build*/
+*.p12
+*.p8
+*.mobileprovision
+*.ipa
+*.xcarchive/
+DerivedData/
+xcuserdata/
+CampusGeometry.json
+CampusMeta.json
+CampusRouting.json
+*.bin
