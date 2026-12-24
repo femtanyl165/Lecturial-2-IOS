@@ -51,6 +51,21 @@ var classroom = original; classroom.studentGroup = group+", xyz"
 assert(PairOverride.apply([drop],to:[classroom],group:"teacher:1",week:testDate).count==1)
 var add = body; add["action"]="add"; add["discipline"]="Физика"; add["end_time"]="10:00"
 assert(PairOverride.apply([PairOverride(add)!],to:[],group:group,week:testDate).first?.title=="Физика")
+let extra = Lesson(date:"26.10.2026",start:"09:00",end:"10:20",title:"Тьюторский час",room:"",teacher:"",pairNumber:1)
+func after(_ time:String,_ n:Int) -> Lesson { Lesson(date:extra.date,start:time,end:"13:00",title:"Организация мероприятий",room:"",teacher:"",pairNumber:n) }
+assert(restHint(extra,after("11:00",2))=="Перерыв 10:20 – 11:00")
+assert(restHint(extra,after("10:59",2))==nil && restHint(extra,after("10:59",3)) != nil)
+assert(restHint(extra,after("10:10",3))==nil)
+let suite = UUID().uuidString
+let prefs = UserDefaults(suiteName:suite)!
+assert(allowsEvent(extra,group:group,defaults:prefs))
+prefs.set([extra.title],forKey:"hiddenExtras")
+assert(!allowsEvent(extra,group:group,defaults:prefs))
+prefs.set(false,forKey:"showExtras")
+assert(allowsEvent(extra,group:"teacher:1",defaults:prefs) && allowsEvent(after("11:00",2),group:group,defaults:prefs))
+prefs.removePersistentDomain(forName:suite)
+assert(PairOverride.apply([],to:[extra],group:group,week:testDate).count==1)
+print("Breaks and extracurricular choices passed")
 let plain = try JSONEncoder().encode(snapshot)
 let gzip = try PackCodec.transform(plain,limit:65536,encode:true)
 let restored = try PackCodec.transform(gzip,limit:1048576,gzip:true)

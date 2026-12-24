@@ -3,6 +3,7 @@ import WidgetKit
 func isForeignLanguage(_ title: String) -> Bool { let name = title.lowercased().replacingOccurrences(of:"ё",with:"е"); return ["иностранн","английск","немецк","французск","иняз"].contains(where:name.contains) }
 func selectedLanguageTeacher(_ group: String) -> String { UserDefaults.standard.string(forKey:"languageTeacher-" + group) ?? "" }
 func matchesLanguageTeacher(_ lesson: Lesson,group: String) -> Bool {
+    guard allowsEvent(lesson,group:group) else { return false }
     let teacher = selectedLanguageTeacher(group).trimmingCharacters(in:.whitespacesAndNewlines)
     return group.hasPrefix("teacher:") || group.hasPrefix("classroom:") || teacher.isEmpty || !isForeignLanguage(lesson.title) || lesson.teacher.trimmingCharacters(in:.whitespaces).isEmpty || lesson.teacher.split(separator:",").contains { $0.trimmingCharacters(in:.whitespacesAndNewlines).localizedCaseInsensitiveCompare(teacher) == .orderedSame }
 }
@@ -32,6 +33,52 @@ struct LanguageTeacherPicker: View {
             teachers = Array(Set(lessons.filter { isForeignLanguage($0.title) }.flatMap { $0.teacher.split(separator:",").map { $0.trimmingCharacters(in:.whitespacesAndNewlines) } }.filter { !$0.isEmpty })).sorted()
             if !selected.isEmpty && !teachers.contains(selected) { teachers.append(selected) }
             if teachers.isEmpty && message.isEmpty { message = "В загруженном расписании пока нет пар иностранного языка." }
+        }
+    }
+}
+
+struct ExtraSettingsLink:View {
+    @AppStorage("group") private var group = ""
+    var body:some View {
+        if !group.hasPrefix("teacher:") && !group.hasPrefix("classroom:") {
+            NavigationLink { ExtraSettings(group:group) } label: { Label("Внеучебные мероприятия",systemImage:"calendar.badge.plus") }
+        }
+    }
+}
+
+private struct ExtraSettings:View {
+    let group:String
+    @AppStorage("showExtras") private var show = true
+    @AppStorage("extraRevision") private var revision = ""
+    @State private var names:[String] = []
+    @State private var hidden = Set(UserDefaults.standard.stringArray(forKey:"hiddenExtras") ?? [])
+    var body:some View {
+        Form {
+            Section {
+                Toggle("Показывать мероприятия",isOn:$show)
+                    .onChange(of:show) { revision = UUID().uuidString }
+            } footer: {
+                Text("Тьюторские часы, встречи и другие события вне учебного плана. Выбор действует в расписании, виджете, напоминаниях и календарях.")
+            }
+            if show {
+                if names.isEmpty { Text("В загруженных неделях мероприятий нет. Новые будут показываться автоматически.").foregroundStyle(.secondary) }
+                else {
+                    Section("Какие показывать") {
+                        ForEach(names,id:\.self) { name in
+                            Toggle(name,isOn:Binding(get:{ !hidden.contains(name) },set:{ value in
+                                if value { hidden.remove(name) } else { hidden.insert(name) }
+                                UserDefaults.standard.set(Array(hidden),forKey:"hiddenExtras")
+                                revision = UUID().uuidString
+                            }))
+                        }
+                    }
+                }
+            }
+        }.navigationTitle("Внеучебные мероприятия").navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            let weeks = UserDefaults.standard.dictionaryRepresentation().filter { $0.key.hasPrefix("week-"+group+"-") }
+            let rows = weeks.values.compactMap { $0 as? Data }.flatMap { (try? JSONDecoder().decode([Lesson].self,from:$0)) ?? [] }
+            names = Set(rows.filter(isExtracurricular).map { $0.title.trimmingCharacters(in:.whitespacesAndNewlines) }).sorted()
         }
     }
 }

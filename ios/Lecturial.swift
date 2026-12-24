@@ -17,6 +17,7 @@ struct Lesson: Codable, Identifiable {
     var onlineURL: String? = nil
     var studentGroup: String? = nil
     var overrideID: String? = nil
+    var pairNumber: Int? = nil
 }
 
 actor ScheduleAPI {
@@ -111,7 +112,7 @@ actor ScheduleAPI {
                 let full = (teacher["fio"] as? String ?? "").trimmingCharacters(in:.whitespacesAndNewlines)
                 return full.isEmpty ? ["last_name","first_name_one","middle_name_one"].compactMap { teacher[$0] as? String }.joined(separator:" ") : full
             }.filter { !$0.isEmpty }
-            return Lesson(date: date, start: raw["startTime"] as? String ?? "", end: raw["endTime"] as? String ?? "", title: title, room: raw["classroom"] as? String ?? "", teacher: Set(people).sorted().joined(separator: ", "), type: raw["groupType"] as? String, address: raw["address"] as? String, comment: raw["comment"] as? String, onlineURL: Cloud.https(raw["urlOnline"] as? String)?.absoluteString, studentGroup: raw["group"] as? String)
+            return Lesson(date: date, start: raw["startTime"] as? String ?? "", end: raw["endTime"] as? String ?? "", title: title, room: raw["classroom"] as? String ?? "", teacher: Set(people).sorted().joined(separator: ", "), type: raw["groupType"] as? String, address: raw["address"] as? String, comment: raw["comment"] as? String, onlineURL: Cloud.https(raw["urlOnline"] as? String)?.absoluteString, studentGroup: raw["group"] as? String, pairNumber: raw["numberPair"] as? Int ?? (raw["numberPair"] as? String).flatMap(Int.init))
         }
         guard group.hasPrefix("teacher:") else { return items }
         return Dictionary(grouping:items) { [$0.date,$0.start,$0.end,$0.title,$0.room,$0.type ?? ""] }.values.map { same in
@@ -244,6 +245,7 @@ struct AppRootView: View {
     }
 }
 struct ScheduleView: View {
+    @AppStorage("extraRevision") private var extraRevision = ""
     @ObservedObject private var curator = Curator.shared
     @ObservedObject private var nearby = Nearby.shared
     @State private var pair:PairDraft?
@@ -289,10 +291,10 @@ struct ScheduleView: View {
                 }
                 ForEach(layout == "days" ? [selectedDay] : Array(0..<7), id: \.self) { offset in
                     let date = Calendar.current.date(byAdding: .day, value: offset, to: week)!
-                    let items = store.lessons.filter { matchesLanguageTeacher($0,group:group) && $0.date == dateKey(date) && (group.hasPrefix("teacher:") || group.hasPrefix("classroom:") || !isExtracurricular($0)) }
+                    let items = visibleLessons.filter { $0.date == dateKey(date) }.sorted { $0.start < $1.start }
                     Section {
                         if items.isEmpty { Text(store.message.hasPrefix("Не удалось") ? "Нет сохранённых данных на этот день" : (store.loading ? "Загрузка…" : "Нет занятий")).foregroundStyle(.secondary) }
-                        ForEach(items) { lesson in
+                        ForEach(Array(items.enumerated()),id:\.element.id) { index,lesson in
                             ExpressiveLessonCard(lesson: lesson, accent: accent, dark: isPaperTheme(theme) ? false : dark, titleSize: titleSize, radius: radius, opacity: opacity, showRoom: showRoom, showTeacher: showTeacher, showEnd: showEnd, wrap: wrap)
                                 .contextMenu {
                                     if curator.groups.contains(group) {
@@ -302,6 +304,14 @@ struct ScheduleView: View {
                                 }
                                 .listRowBackground(Color.clear).listRowSeparator(.hidden)
                                 .listRowInsets(EdgeInsets(top: spacing / 2, leading: 16, bottom: spacing / 2, trailing: 16))
+                            if index+1 < items.count, let hint = restHint(lesson,items[index+1]) {
+                                HStack(spacing:12) {
+                                    Rectangle().frame(height:1).opacity(0.25)
+                                    Text(hint).font(.caption.weight(.medium)).fixedSize(horizontal:true,vertical:false)
+                                    Rectangle().frame(height:1).opacity(0.25)
+                                }.foregroundStyle(.secondary).listRowBackground(Color.clear)
+                                    .listRowSeparator(.hidden).listRowInsets(EdgeInsets(top:0,leading:20,bottom:0,trailing:20))
+                            }
                         }
                     } header: {
                         HStack { Text(date.formatted(.dateTime.weekday(.wide).day().month())); if Calendar.current.isDateInToday(date) { Text("Сегодня").font(.caption.bold()).padding(.horizontal, 10).padding(.vertical, 5).background(accent.opacity(0.18), in: Capsule()) } }.font(.headline).foregroundStyle(accent).textCase(nil).padding(.vertical, 8)
@@ -332,11 +342,20 @@ struct ScheduleView: View {
                     store.lessons = rows; store.message = "Получено по Bluetooth"
                 }
             }
+            .onChange(of:extraRevision) {
+                let rows = visibleLessons
+                Task {
+                    await SystemFeatures.update(rows,group:group)
+                    await LessonAlertService.update(UpdateData.lessons().filter { ($0.begin ?? .distantPast) > Date() })
+                    await OutlookSync.shared.automatic(lessons:rows,group:group,week:week)
+                    await PhoneCalendar.shared.sync()
+                }
+            }
             .onChange(of:languageTeacherRevision) { _,_ in store.objectWillChange.send() }
             .task(id: group) { while !Task.isCancelled { await SystemFeatures.update([], group: group); do { try await Task.sleep(nanoseconds: 30_000_000_000) } catch { break } } }
             .sheet(isPresented:$settings,onDismiss:{ Task { await store.load(group:group,week:week) } }) {
                 NavigationStack { Form {
-                    Section("Учёба") { LanguageTeacherPicker(); NavigationLink("Найти группу, преподавателя, аудиторию") { TargetSearchView() }; TextField("Ключ расписания", text: $group).autocorrectionDisabled() }
+                    Section("Учёба") { LanguageTeacherPicker(); ExtraSettingsLink(); NavigationLink("Найти группу, преподавателя, аудиторию") { TargetSearchView() }; TextField("Ключ расписания", text: $group).autocorrectionDisabled() }
                     Section {
                     HStack(spacing: 16) { Image("LecturialAvatar").resizable().frame(width: 64, height: 64).clipShape(RoundedRectangle(cornerRadius: 16)); VStack(alignment: .leading) { Text("Lecturial 2").font(.headline); Text("Расписание Сириуса").foregroundStyle(.secondary) } }
                 }
@@ -475,6 +494,7 @@ struct AppearanceView: View {
                     Text("Интенсивность"); Slider(value: $intensity, in: 0.1...1)
                 }
                 Section("Карточки расписания") {
+                    ExtraSettingsLink()
                     Toggle("Аудитория", isOn: $room); Toggle("Преподаватель", isOn: $teacher); Toggle("Время окончания", isOn: $end); Toggle("Перенос названий", isOn: $wrap)
                     Text("Размер текста: \(Int(titleSize))"); Slider(value: $titleSize, in: 12...28, step: 1)
                     Text("Интервалы: \(Int(spacing))"); Slider(value: $spacing, in: 0...40, step: 1)
@@ -618,12 +638,26 @@ struct ExpressiveLessonCard: View {
         }
     }
     var timeLabel: some View { Text(lesson.start + (showEnd ? " – " + lesson.end : "")).font(.system(.subheadline, design: .monospaced).weight(.medium)).foregroundStyle(accent) }
-    @ViewBuilder var typeChip: some View { if let type = lesson.type, !type.isEmpty { Text(type).font(.caption.weight(.medium)).foregroundStyle(accent).padding(.horizontal, 12).padding(.vertical, 7).background(accent.opacity(dark ? 0.14 : 0.1), in: Capsule()).fixedSize(horizontal: false, vertical: true) } }
+    @ViewBuilder var typeChip: some View { if let type = lesson.type ?? (isExtracurricular(lesson) ? "Внеучебное":nil), !type.isEmpty { Text(type).font(.caption.weight(.medium)).foregroundStyle(accent).padding(.horizontal, 12).padding(.vertical, 7).background(accent.opacity(dark ? 0.14 : 0.1), in: Capsule()).fixedSize(horizontal: false, vertical: true) } }
 }
 
 func isExtracurricular(_ lesson: Lesson) -> Bool {
     let type = (lesson.type ?? "").lowercased(), title = lesson.title.trimmingCharacters(in:.whitespaces).lowercased()
     return ["внеучеб","внеурочн","мероприят"].contains(where:type.contains) || ["мероприятие","внеурочное мероприятие","лекция по теме","экскурсия","фестиваль","встреча с ","встречи с ","тьюторский час"].contains(where:title.hasPrefix)
+}
+
+func restHint(_ current:Lesson,_ next:Lesson) -> String? {
+    guard current.date == next.date, let end = WeekFormat.clock(current.end),
+          let start = WeekFormat.clock(next.start), start > end else { return nil }
+    func minutes(_ s:String) -> Int { (Int(s.prefix(2)) ?? 0)*60 + (Int(s.suffix(2)) ?? 0) }
+    let missing = current.pairNumber.flatMap { a in next.pairNumber.map { $0 > a+1 } } ?? false
+    return missing || minutes(start)-minutes(end)>=40 ? "Перерыв \(end) – \(start)" : nil
+}
+
+func allowsEvent(_ lesson:Lesson,group:String,defaults:UserDefaults = .standard) -> Bool {
+    guard !group.hasPrefix("teacher:"), !group.hasPrefix("classroom:"), isExtracurricular(lesson) else { return true }
+    let hidden = defaults.stringArray(forKey:"hiddenExtras") ?? []
+    return (defaults.object(forKey:"showExtras") as? Bool ?? true) && !hidden.contains(lesson.title.trimmingCharacters(in:.whitespacesAndNewlines))
 }
 
 func timeMinutes(_ value: String?) -> Int { guard let clock = WeekFormat.clock(value) else { return 0 }; return (Int(clock.prefix(2)) ?? 0)*60 + (Int(clock.suffix(2)) ?? 0) }

@@ -117,7 +117,7 @@ struct PairOverride: Identifiable {
             default: if !teacher, let added = change.applying(to:nil) { lessons.append(added) }
             }
         }
-        return lessons.filter { teacher || group.hasPrefix("classroom:") || !isExtracurricular($0) }
+        return lessons
             .sorted { ($0.date,$0.start,$0.title) < ($1.date,$1.start,$1.title) }
     }
 }
