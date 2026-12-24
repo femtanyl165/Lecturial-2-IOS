@@ -1,0 +1,63 @@
+Lecturial 2
+Copyright (c) 2026 neckmnull (https://github.com/neckmnull). Все права защищены. All rights reserved.
+
+—— Русский ——
+
+1. Исходный код, документация и прочие материалы этого репозитория (далее — «Проект») принадлежат автору.
+   Этот файл не даёт открытой лицензии.
+
+2. Разрешено без отдельного согласия:
+   а) просматривать исходный код на GitHub;
+   б) устанавливать и использовать официальные сборки приложения из раздела Releases этого репозитория
+      для личных некоммерческих целей.
+
+3. Только с предварительного письменного разрешения автора можно:
+   а) копировать код Проекта или его части, в том числе в другие проекты;
+   б) изменять код и распространять изменённые версии;
+   в) распространять Проект или собранные из него приложения;
+   г) использовать Проект в коммерческих целях.
+   Чтобы получить разрешение, напишите автору через GitHub: https://github.com/neckmnull.
+   Разрешение действует только в том объёме, в котором оно дано явно.
+
+4. Условия GitHub позволяют пользователям просматривать публичный репозиторий и делать его форк на GitHub.
+   Этот файл не даёт никаких прав сверх этого.
+
+5. Модуль navigator/ (НТУ Навигатор) принадлежит своему автору и включён в Проект с его разрешения.
+   Сторонние компоненты (шрифт Manrope, иконки Material Symbols и другие) распространяются на своих
+   условиях: см. NOTICE, docs/THIRD_PARTY_NOTICES.md и папку licenses/.
+
+6. Версии Проекта, опубликованные до 14 декабря 2026 года под лицензией Apache 2.0, остаются под ней
+   в том виде, в каком были опубликованы. Эти условия действуют для всех последующих изменений.
+
+7. Проект предоставляется «как есть», без каких-либо гарантий. Автор не отвечает за ущерб,
+   возникший при его использовании.
+
+—— English ——
+
+1. The source code, documentation and other material in this repository (the "Project") belong to the author.
+   This file does not grant an open-source license.
+
+2. You may, without separate permission:
+   a) view the source code on GitHub;
+   b) install and use the official builds from this repository's Releases for personal, non-commercial purposes.
+
+3. Only with the author's prior written permission may you:
+   a) copy the Project's code or any part of it, including into other projects;
+   b) modify the code or distribute modified versions;
+   c) distribute the Project or apps built from it;
+   d) use the Project commercially.
+   To ask for permission, contact the author on GitHub: https://github.com/neckmnull.
+   A permission covers only what it states explicitly.
+
+4. GitHub's Terms of Service let users view this public repository and fork it on GitHub.
+   This file grants no rights beyond that.
+
+5. The navigator/ module (НТУ Навигатор) belongs to its author and is included with their permission.
+   Third-party components (the Manrope font, Material Symbols icons and others) keep their own terms:
+   see NOTICE, docs/THIRD_PARTY_NOTICES.md and the licenses/ folder.
+
+6. Versions of the Project published before 14 December 2026 under the Apache License 2.0 remain under
+   that license as published. These terms apply to all later changes.
+
+7. The Project is provided "as is", without warranty of any kind. The author is not liable for any damage
+   arising from its use.
